@@ -88,6 +88,8 @@ function doPost(e) {
       case 'criar_pastas_drive':          return respOk(criarTodasPastas())
       // Só leitura: diz quais abas o app usa, quais sobram e quais faltam.
       case 'conferir_abas':               return respOk(conferirAbas())
+      // Só leitura: o que espera assinatura e o que não foi salvo direito.
+      case 'auditoria':                   return respOk(auditoria())
       case 'listar_exames':               return respOk(listarExames())
       case 'listar_epi_estoque':          return respOk(listarEpiEstoque())
       case 'listar_epi_entregas':         return respOk(listarEpiEntregas())
@@ -163,7 +165,7 @@ function doGet(e) {
 
 // Sobe junto com o deploy. Aberta a URL /exec, diz qual versão está no ar —
 // é como se confere que o deploy realmente pegou, sem depender de sintoma.
-var VERSAO_BACKEND = '20260906'
+var VERSAO_BACKEND = '20260907'
 
 function verificarLogin(usuario, senha) {
   if (!usuario || !senha) return null
@@ -1124,6 +1126,122 @@ function conferirAbas() {
     em_uso: existentes.filter(function (s) { return eUsada[s.nome] }),
     extras: existentes.filter(function (s) { return !eUsada[s.nome] }),
     faltando: usadas.filter(function (n) { return nomes.indexOf(n) < 0 }),
+  }
+}
+
+// Dias corridos desde uma data dd/MM/yyyy (ou ISO). A idade é o que
+// transforma uma lista de pendências em prioridade: 3 dias é normal,
+// 90 dias é documento esquecido.
+function diasDesde(texto) {
+  var d = parseDataFlex(String(texto || '').split(' ')[0])
+  if (!d) return null
+  return Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400000))
+}
+
+// A auditoria que o dono pede de tempos em tempos: o que está parado
+// esperando assinatura, e o que não foi salvo direito no Drive. Lê as
+// abas e os links que o app deveria ter gravado. SÓ LEITURA — não
+// reenvia, não baixa, não corrige: aponta, com idade em dias.
+function auditoria() {
+  var pendentes = [], recusados = [], mal_salvos = []
+  var epi_pendentes = [], epi_acumulados = {}, ferias_pendentes = []
+  var pagamentos_abertos = [], sem_pasta = []
+
+  lerAbaComoObjetos(CONFIG.ABAS.FOLHA).forEach(function (f) {
+    var st = String(f['STATUS'] || '').trim()
+    var item = {
+      func: String(f['FUNCIONÁRIO'] || ''), comp: String(f['COMPETÊNCIA'] || ''),
+      tipo: String(f['TIPO'] || 'Folha'), desde: String(f['DATA ENVIO'] || ''),
+      dias: diasDesde(f['DATA ENVIO']),
+    }
+    if (st === 'Pendente' || st === 'Aguardando Assinatura') {
+      item.via = st === 'Pendente' ? 'ZapSign' : 'assinatura própria'
+      pendentes.push(item)
+    } else if (st === 'Recusado') {
+      recusados.push(item)
+    } else if (st === 'Assinado' && !String(f['LINK DOC ASSINADO'] || '').trim()) {
+      mal_salvos.push({ onde: item.tipo + ' ' + item.comp, func: item.func,
+        problema: 'assinado, mas o PDF assinado não está salvo no Drive' })
+    }
+    // Importado veio da planilha do escritório, sem PDF — não é defeito.
+    if (st !== 'Importado' && !String(f['LINK PDF ORIGINAL'] || '').trim()) {
+      mal_salvos.push({ onde: item.tipo + ' ' + item.comp, func: item.func,
+        problema: 'sem o PDF original no Drive (o Drive falhou na hora do envio)' })
+    }
+  })
+
+  // EPI: um recibo cobre várias linhas — agrupa para a lista dizer
+  // "1 recibo com 4 itens", não quatro pendências fantasma.
+  try {
+    var grupos = {}
+    lerAbaComoObjetos(CONFIG.ABAS.EPI_ENTREGAS).forEach(function (e) {
+      var st = String(e['ASSINADO?'] || '').trim()
+      var chave = String(e['ZAPSIGN_DOC'] || 'proprio') + '|' +
+                  String(e['FUNCIONÁRIO'] || '') + '|' + String(e['DATA ENTREGA'] || '')
+      if (st === 'Pendente' || st === 'Aguardando Assinatura') {
+        if (!grupos[chave]) {
+          grupos[chave] = { func: String(e['FUNCIONÁRIO'] || ''), itens: 0,
+            desde: String(e['DATA ENTREGA'] || ''), dias: diasDesde(e['DATA ENTREGA']),
+            via: st === 'Pendente' ? 'ZapSign' : 'assinatura própria' }
+          epi_pendentes.push(grupos[chave])
+        }
+        grupos[chave].itens++
+      } else if (st === 'Acumulado') {
+        var n = String(e['FUNCIONÁRIO'] || '')
+        epi_acumulados[n] = (epi_acumulados[n] || 0) + 1
+      } else if (st === 'Sim' && !String(e['LINK DOC ASSINADO'] || '').trim()) {
+        var km = 'epi-doc|' + chave
+        if (!grupos[km]) {
+          grupos[km] = { marcado: true }
+          mal_salvos.push({ onde: 'Recibo de EPI de ' + String(e['DATA ENTREGA'] || '?'),
+            func: String(e['FUNCIONÁRIO'] || ''),
+            problema: 'assinado, mas o PDF assinado não está salvo no Drive' })
+        }
+      }
+    })
+  } catch (e) {}
+
+  try {
+    lerAbaComoObjetos(ABA_FERIAS).forEach(function (fe) {
+      if (String(fe['STATUS'] || '').trim() !== 'Pendente') return
+      ferias_pendentes.push({ func: String(fe['NOME_FUNC'] || ''),
+        inicio: String(fe['INICIO'] || ''), desde: String(fe['DATA_ENVIO'] || ''),
+        dias: diasDesde(fe['DATA_ENVIO']) })
+    })
+  } catch (e) {}
+
+  try {
+    lerAbaComoObjetos(ABA_PAGAMENTOS).forEach(function (p) {
+      if (String(p['CANCELADO'] || '').trim() === 'Sim') return
+      var st = String(p['STATUS'] || '').trim()
+      if (st === 'Pago') return
+      pagamentos_abertos.push({ func: String(p['NOME_FUNC'] || ''),
+        comp: String(p['COMPETENCIA'] || ''), valor: p['VALOR_LIQUIDO'] || '',
+        status: st || '(sem status)', dias: diasDesde(p['DATA_GERACAO']) })
+    })
+  } catch (e) {}
+
+  lerAbaComoObjetos(CONFIG.ABAS.FUNCIONARIOS).forEach(function (f) {
+    if (String(f['STATUS'] || '').trim() !== 'Ativo') return
+    if (!String(f['LINK_DRIVE'] || '').trim()) sem_pasta.push(String(f['NOME_COMPLETO'] || ''))
+  })
+
+  var maisVelhoPrimeiro = function (a, b) { return (b.dias || 0) - (a.dias || 0) }
+  pendentes.sort(maisVelhoPrimeiro)
+  epi_pendentes.sort(maisVelhoPrimeiro)
+
+  var acumulados = Object.keys(epi_acumulados).map(function (n) {
+    return { func: n, itens: epi_acumulados[n] }
+  })
+
+  return {
+    gerada_em: Utilities.formatDate(new Date(), 'America/Sao_Paulo', 'dd/MM/yyyy HH:mm'),
+    pendentes: pendentes, epi_pendentes: epi_pendentes, ferias_pendentes: ferias_pendentes,
+    recusados: recusados, epi_acumulados: acumulados,
+    pagamentos_abertos: pagamentos_abertos, mal_salvos: mal_salvos, sem_pasta: sem_pasta,
+    total_problemas: pendentes.length + epi_pendentes.length + ferias_pendentes.length +
+      recusados.length + acumulados.length + pagamentos_abertos.length +
+      mal_salvos.length + sem_pasta.length,
   }
 }
 
