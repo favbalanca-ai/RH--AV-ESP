@@ -48,7 +48,7 @@ const EPI_SUGERIDOS_PERFIL = {
 // e o HTML velho — aí um card novo simplesmente não existia no DOM e a tela
 // ficava faltando pedaço, sem erro nenhum. Esta versão é comparada com a do
 // <meta> do HTML: divergiu, o app avisa em vez de parecer quebrado.
-const APP_VERSION = '20260906'
+const APP_VERSION = '20260907'
 
 function conferirVersaoHtml() {
   const meta = document.querySelector('meta[name="app-version"]')
@@ -1181,6 +1181,48 @@ async function conferirAbas() {
   }
   html += `<div style="font-size:11px;font-weight:700;color:var(--text-secondary);margin:10px 0 2px">Em uso pelo app — não renomear nem apagar</div>`
   html += d.em_uso.map(s => linha('check', 'var(--verde-text)', s.nome, s.linhas + ' linha(s)')).join('')
+  el.innerHTML = html
+}
+
+// A auditoria responde as duas perguntas de rotina do dono: o que está
+// parado esperando assinatura (com a idade em dias, que é o que vira
+// prioridade) e o que não foi salvo direito no Drive. O servidor varre
+// as abas; aqui só se desenha. Só leitura — nada é reenviado.
+async function rodarAuditoria() {
+  const el = document.getElementById('diag-auditoria')
+  if (el) el.innerHTML = '<div class="af-nota">Varrendo a planilha…</div>'
+  const res = await chamarGAS({ acao: 'auditoria' })
+  if (!res || !res.ok) {
+    if (el) el.innerHTML = `<div class="af-nota">Não consegui auditar: ${esc((res && res.erro) || 'sem resposta')}</div>`
+    return
+  }
+  const d = res.data
+  const idade = x => x.dias == null ? '' : ` · há <strong>${x.dias}</strong> dia(s)`
+  const linha = html => `<div style="font-size:12px;padding:4px 0;border-bottom:0.5px solid var(--border);line-height:1.45">${html}</div>`
+  const secao = (titulo, itens, f) => (itens && itens.length)
+    ? `<div style="font-size:11px;font-weight:700;color:var(--text-secondary);margin:10px 0 2px">${titulo} (${itens.length})</div>`
+      + itens.map(x => linha(f(x))).join('')
+    : ''
+
+  let html = `<div class="af-nota">Auditoria de ${esc(d.gerada_em)} — <strong>${d.total_problemas}</strong> apontamento(s).</div>`
+  if (!d.total_problemas) html += '<div class="af-nota">🎉 Nada aguardando assinatura e nada mal salvo.</div>'
+
+  html += secao('✍️ Folhas aguardando assinatura', d.pendentes, x =>
+    `<strong>${esc(x.func)}</strong> — ${esc(x.tipo)} ${esc(normalizarComp(x.comp))} · ${esc(x.via)}${idade(x)}`)
+  html += secao('🦺 Recibos de EPI aguardando assinatura', d.epi_pendentes, x =>
+    `<strong>${esc(x.func)}</strong> — ${x.itens} item(ns) · ${esc(x.via)}${idade(x)}`)
+  html += secao('🌴 Férias aguardando assinatura', d.ferias_pendentes, x =>
+    `<strong>${esc(x.func)}</strong> — início ${esc(x.inicio)}${idade(x)}`)
+  html += secao('🧺 EPI acumulado sem fechar o mês', d.epi_acumulados, x =>
+    `<strong>${esc(x.func)}</strong> — ${x.itens} item(ns) esperando o fechamento`)
+  html += secao('⛔ Assinatura recusada', d.recusados, x =>
+    `<strong>${esc(x.func)}</strong> — ${esc(x.tipo)} ${esc(normalizarComp(x.comp))}${idade(x)}`)
+  html += secao('💰 Ordens de pagamento em aberto', d.pagamentos_abertos, x =>
+    `<strong>${esc(x.func)}</strong> — ${esc(normalizarComp(x.comp))} · R$ ${formatarValor(x.valor || 0)} · ${esc(x.status)}${idade(x)}`)
+  html += secao('💾 Não salvo corretamente no Drive', d.mal_salvos, x =>
+    `<strong>${esc(x.func)}</strong> — ${esc(x.onde)}: ${esc(x.problema)}`)
+  html += secao('📁 Funcionário ativo sem pasta no Drive', d.sem_pasta, x =>
+    `<strong>${esc(x)}</strong> — use o botão "Criar pastas que faltam no Drive"`)
   el.innerHTML = html
 }
 
@@ -4879,7 +4921,7 @@ const ETAPA_IA = {
 // VERSÃO IMPLANTADA, que é um retrato do código, não o código atual. Sem
 // aviso, o usuário conserta, recarrega, vê o mesmo defeito e conclui que o
 // conserto não funcionou — quando na verdade ele nunca entrou no ar.
-const VERSAO_BACKEND_ESPERADA = '20260906'
+const VERSAO_BACKEND_ESPERADA = '20260907'
 
 function avisoServidorAntigo(versao) {
   if (!versao || String(versao) >= VERSAO_BACKEND_ESPERADA) return ''
